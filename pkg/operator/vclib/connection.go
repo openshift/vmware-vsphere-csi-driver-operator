@@ -18,6 +18,7 @@ import (
 	legacy "k8s.io/legacy-cloud-providers/vsphere"
 
 	"github.com/vmware/govmomi"
+	"github.com/vmware/govmomi/session"
 	"gopkg.in/gcfg.v1"
 	"k8s.io/klog/v2"
 )
@@ -38,6 +39,8 @@ type VSphereConnection struct {
 	Hostname   string
 	Port       string
 	Insecure   bool
+	CAFile     string
+	Thumbprint string
 	Config     *VSphereConfig
 }
 
@@ -71,22 +74,43 @@ func (c *VSphereConfig) LoadConfig(data string) error {
 
 // GetVCenterHostname get the vcenter's hostname.
 func (c *VSphereConfig) GetVCenterHostname(vcenter string) (string, error) {
-	vcenterConfig, ok := c.Config.VirtualCenter[vcenter]
+	vcenterConfig, ok := c.findVirtualCenter(vcenter)
 	if ok {
-		return vcenterConfig.VCenterIP, nil
-	} else {
-		return "", errors.New("vcenter not found")
+		if vcenterConfig.VCenterIP != "" {
+			return vcenterConfig.VCenterIP, nil
+		}
+		return vcenter, nil
 	}
+	return "", errors.New("vcenter not found")
 }
 
 // IsInsecure returns true if the vcenter is configured to have an insecure connection.
 func (c *VSphereConfig) IsInsecure(vcenter string) (bool, error) {
-	vcenterConfig, ok := c.Config.VirtualCenter[vcenter]
+	vcenterConfig, ok := c.findVirtualCenter(vcenter)
 	if ok {
 		return vcenterConfig.InsecureFlag, nil
-	} else {
-		return true, errors.New("vcenter not found")
 	}
+	return true, errors.New("vcenter not found")
+}
+
+func (c *VSphereConfig) findVirtualCenter(vcenter string) (*config.VirtualCenterConfig, bool) {
+	if c == nil || c.Config == nil || vcenter == "" {
+		return nil, false
+	}
+	// Accept a map-key hit only when that entry's server identity matches.
+	// A key that names host A but whose server field points at B must not
+	// satisfy a lookup for A (credentials for A would otherwise target B).
+	if vc, ok := c.Config.VirtualCenter[vcenter]; ok && vc != nil {
+		if vc.VCenterIP == "" || vc.VCenterIP == vcenter {
+			return vc, true
+		}
+	}
+	for _, vc := range c.Config.VirtualCenter {
+		if vc != nil && vc.VCenterIP == vcenter {
+			return vc, true
+		}
+	}
+	return nil, false
 }
 
 // GetDatacenters gets the datacenters.  Falls back to legacy style ini lookup if vcenter not found in primary config.
@@ -130,13 +154,36 @@ func NewVSphereConnection(username, password, vcenter string, cfg *VSphereConfig
 	if err != nil {
 		return nil, err
 	}
+	caFile, thumbprint := cfg.GetTLSTrust(vcenter)
 	return &VSphereConnection{
-		Username: username,
-		Password: password,
-		Config:   cfg,
-		Hostname: hostname,
-		Insecure: isInsecure,
+		Username:   username,
+		Password:   password,
+		Config:     cfg,
+		Hostname:   hostname,
+		Insecure:   isInsecure,
+		CAFile:     caFile,
+		Thumbprint: thumbprint,
 	}, nil
+}
+
+// GetTLSTrust returns CA file and certificate thumbprint for the vCenter entry.
+func (c *VSphereConfig) GetTLSTrust(vcenter string) (caFile, thumbprint string) {
+	if c == nil || c.Config == nil {
+		return "", ""
+	}
+	vc, ok := c.findVirtualCenter(vcenter)
+	if !ok {
+		return c.Config.Global.CAFile, c.Config.Global.Thumbprint
+	}
+	caFile = vc.CAFile
+	if caFile == "" {
+		caFile = c.Config.Global.CAFile
+	}
+	thumbprint = vc.Thumbprint
+	if thumbprint == "" {
+		thumbprint = c.Config.Global.Thumbprint
+	}
+	return caFile, thumbprint
 }
 
 // Connect makes connection to vCenter and sets VSphereConnection.Client.
@@ -180,17 +227,34 @@ func (connection *VSphereConnection) NewClient(ctx context.Context) error {
 	// Set user to nil to prevent login during client creation.
 	// See https://github.com/vmware/govmomi/blob/main/client.go#L91
 	serverURL.User = nil
-	client, err := govmomi.NewClient(tctx, serverURL, connection.Insecure)
+
+	// Build the SOAP client explicitly so CA/thumbprint trust can be applied while
+	// keeping certificate verification enabled when Insecure is false.
+	soapClient := soap.NewClient(serverURL, connection.Insecure)
+	// When Insecure is true the client skips verification; loading a CA is
+	// unnecessary and can fail reconciliation if the CA file is missing.
+	if !connection.Insecure && connection.CAFile != "" {
+		if err := soapClient.SetRootCAs(connection.CAFile); err != nil {
+			return fmt.Errorf("failed to configure vCenter CA file %q: %w", connection.CAFile, err)
+		}
+	}
+	if !connection.Insecure && connection.Thumbprint != "" {
+		soapClient.SetThumbprint(serverURL.Host, connection.Thumbprint)
+	}
+
+	vimClient, err := vim25.NewClient(tctx, soapClient)
 	if err != nil {
 		return err
 	}
-
-	// Set up user agent before login
 	operatorVersion := version.Get()
-	client.UserAgent = fmt.Sprintf("vmware-vsphere-csi-driver-operator/%s", operatorVersion)
+	vimClient.UserAgent = fmt.Sprintf("vmware-vsphere-csi-driver-operator/%s", operatorVersion)
+
+	client := &govmomi.Client{
+		Client:         vimClient,
+		SessionManager: session.NewManager(vimClient),
+	}
 
 	userInfo := url.UserPassword(connection.Username, connection.Password)
-
 	err = client.Login(ctx, userInfo)
 	if err != nil {
 		msg := fmt.Sprintf("error logging into vcenter: %v", err)
