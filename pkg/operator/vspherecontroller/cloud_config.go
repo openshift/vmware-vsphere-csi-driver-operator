@@ -2,6 +2,7 @@ package vspherecontroller
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	ocpv1 "github.com/openshift/api/config/v1"
@@ -131,6 +132,23 @@ func validateConfigForInfra(cfg *vclib.VSphereConfig, infra *ocpv1.Infrastructur
 		return nil
 	}
 
+	infraServers := make(map[string]struct{}, len(infraVCenters))
+	for _, spec := range infraVCenters {
+		infraServers[spec.Server] = struct{}{}
+	}
+	// Reject map keys that name an Infra server but whose server field points
+	// elsewhere. Those collisions can route one server's credentials to another
+	// host via key-first connection lookup. Tenant-reference keys (key not an
+	// Infra server) remain valid.
+	for key, vc := range cfg.Config.VirtualCenter {
+		identity := virtualCenterServerIdentity(key, vc)
+		if identity != key {
+			if _, ok := infraServers[key]; ok {
+				return fmt.Errorf("vcenter map key %q has mismatched server %q in cloud config", key, identity)
+			}
+		}
+	}
+
 	matchedKeys := make(map[string]struct{}, len(infraVCenters))
 	matchedServers := make(map[string]struct{}, len(infraVCenters))
 	for _, spec := range infraVCenters {
@@ -200,6 +218,8 @@ func splitCSV(value string) []string {
 // Map-key hits are accepted only when virtualCenterServerIdentity agrees, so a key that
 // names one host but whose server field points elsewhere is not treated as that host.
 // Tenant-reference keys (key != server) still match via VCenterIP identity.
+// When multiple entries share the same identity, the match is chosen in sorted key
+// order so TLS overlay selection is deterministic across reconciles.
 func findVirtualCenter(cfg *vclib.VSphereConfig, server string) (*cpvconfig.VirtualCenterConfig, string, bool) {
 	if cfg == nil || cfg.Config == nil || server == "" {
 		return nil, "", false
@@ -209,7 +229,13 @@ func findVirtualCenter(cfg *vclib.VSphereConfig, server string) (*cpvconfig.Virt
 			return vc, server, true
 		}
 	}
-	for key, vc := range cfg.Config.VirtualCenter {
+	keys := make([]string, 0, len(cfg.Config.VirtualCenter))
+	for key := range cfg.Config.VirtualCenter {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		vc := cfg.Config.VirtualCenter[key]
 		if vc == nil {
 			continue
 		}
@@ -342,7 +368,7 @@ func mergeTLSFromRaw(managed, raw *vclib.VSphereConfig) {
 		}
 		managedVC := managed.Config.VirtualCenter[managedKeys[0]]
 		if rawVC != nil && managedVC != nil {
-			applyPlaceholderTLS(managedVC, rawVC, raw.Config.Global.InsecureFlag, raw.Config.Global.CAFile, raw.Config.Global.Thumbprint)
+			applyPlaceholderTLS(managedVC, rawVC, raw.Config.Global.CAFile, raw.Config.Global.Thumbprint)
 		}
 	}
 }
@@ -361,10 +387,11 @@ func applyExactHostTLS(dst, src *cpvconfig.VirtualCenterConfig, globalCAFile, gl
 	applyCAAndThumbprint(dst, src, globalCAFile, globalThumbprint)
 }
 
-// applyPlaceholderTLS transfers TLS for the Assisted one-placeholder -> one-real-host case.
-// Global insecure is honored because INI often sets insecure only under [Global].
-func applyPlaceholderTLS(dst, src *cpvconfig.VirtualCenterConfig, globalInsecure bool, globalCAFile, globalThumbprint string) {
-	dst.InsecureFlag = src.InsecureFlag || globalInsecure
+// applyPlaceholderTLS transfers CA/thumbprint for the Assisted one-placeholder ->
+// one-real-host case. Managed InsecureFlag is preserved: raw Global insecure must
+// not disable certificate verification for an explicitly secure managed vCenter.
+// CA/thumbprint from the placeholder (or Global) still overlay as before.
+func applyPlaceholderTLS(dst, src *cpvconfig.VirtualCenterConfig, globalCAFile, globalThumbprint string) {
 	applyCAAndThumbprint(dst, src, globalCAFile, globalThumbprint)
 }
 

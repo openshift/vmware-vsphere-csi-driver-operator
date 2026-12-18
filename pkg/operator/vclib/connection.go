@@ -94,11 +94,16 @@ func (c *VSphereConfig) IsInsecure(vcenter string) (bool, error) {
 }
 
 func (c *VSphereConfig) findVirtualCenter(vcenter string) (*config.VirtualCenterConfig, bool) {
-	if c == nil || c.Config == nil {
+	if c == nil || c.Config == nil || vcenter == "" {
 		return nil, false
 	}
+	// Accept a map-key hit only when that entry's server identity matches.
+	// A key that names host A but whose server field points at B must not
+	// satisfy a lookup for A (credentials for A would otherwise target B).
 	if vc, ok := c.Config.VirtualCenter[vcenter]; ok && vc != nil {
-		return vc, true
+		if vc.VCenterIP == "" || vc.VCenterIP == vcenter {
+			return vc, true
+		}
 	}
 	for _, vc := range c.Config.VirtualCenter {
 		if vc != nil && vc.VCenterIP == vcenter {
@@ -226,12 +231,14 @@ func (connection *VSphereConnection) NewClient(ctx context.Context) error {
 	// Build the SOAP client explicitly so CA/thumbprint trust can be applied while
 	// keeping certificate verification enabled when Insecure is false.
 	soapClient := soap.NewClient(serverURL, connection.Insecure)
-	if connection.CAFile != "" {
+	// When Insecure is true the client skips verification; loading a CA is
+	// unnecessary and can fail reconciliation if the CA file is missing.
+	if !connection.Insecure && connection.CAFile != "" {
 		if err := soapClient.SetRootCAs(connection.CAFile); err != nil {
 			return fmt.Errorf("failed to configure vCenter CA file %q: %w", connection.CAFile, err)
 		}
 	}
-	if connection.Thumbprint != "" {
+	if !connection.Insecure && connection.Thumbprint != "" {
 		soapClient.SetThumbprint(serverURL.Host, connection.Thumbprint)
 	}
 

@@ -60,8 +60,8 @@ func TestLoadCloudConfigPrefersManaged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IsInsecure: %v", err)
 	}
-	if !insecure {
-		t.Fatalf("expected insecure-flag preserved from raw Global/placeholder")
+	if insecure {
+		t.Fatalf("placeholder TLS merge must keep managed insecureFlag:false despite raw Global insecure")
 	}
 
 	conn, err := vclib.NewVSphereConnection("user", "pass", testRealVCenter, cfg)
@@ -503,6 +503,148 @@ vcenter:
 	}
 	if err := validateConfigForInfra(cfg, infra); err != nil {
 		t.Fatalf("single tenant-reference entry should be valid: %v", err)
+	}
+}
+
+func TestValidateConfigRejectsInfraKeyServerCollision(t *testing.T) {
+	infra := testlib.GetInfraObject()
+	infra.Spec.PlatformSpec.VSphere = &configv1.VSpherePlatformSpec{
+		VCenters: []configv1.VSpherePlatformVCenterSpec{
+			{Server: "a.example.com", Datacenters: []string{"Datacenter"}},
+			{Server: "b.example.com", Datacenters: []string{"Datacenter"}},
+		},
+	}
+	cfg := &vclib.VSphereConfig{}
+	if err := cfg.LoadConfig(`
+global:
+  secretName: vsphere-creds
+  secretNamespace: kube-system
+vcenter:
+  a.example.com:
+    server: b.example.com
+    datacenters:
+    - Datacenter
+  tenant-a:
+    server: a.example.com
+    datacenters:
+    - Datacenter
+`); err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	err := validateConfigForInfra(cfg, infra)
+	if err == nil {
+		t.Fatalf("expected error for Infra map-key/server collision")
+	}
+	if !strings.Contains(err.Error(), "mismatched server") {
+		t.Fatalf("expected mismatched server error, got: %v", err)
+	}
+}
+
+func TestPlaceholderTLSKeepsManagedInsecureFlag(t *testing.T) {
+	managed := &vclib.VSphereConfig{}
+	if err := managed.LoadConfig(`
+global:
+  insecureFlag: false
+  secretName: vsphere-creds
+  secretNamespace: kube-system
+vcenter:
+  vcenter.ci.example.com:
+    server: vcenter.ci.example.com
+    insecureFlag: false
+    datacenters:
+    - Datacenter
+`); err != nil {
+		t.Fatalf("LoadConfig managed: %v", err)
+	}
+	raw := &vclib.VSphereConfig{}
+	if err := raw.LoadConfig(`
+[Global]
+secret-name = "vsphere-creds"
+secret-namespace = "kube-system"
+insecure-flag = "1"
+ca-file = "/etc/ssl/placeholder-ca.pem"
+
+[VirtualCenter "vcenterplaceholder"]
+datacenters = "Datacenter"
+`); err != nil {
+		t.Fatalf("LoadConfig raw: %v", err)
+	}
+
+	mergeTLSFromRaw(managed, raw)
+	managedVC := managed.Config.VirtualCenter[testRealVCenter]
+	if managedVC == nil {
+		t.Fatalf("expected managed entry")
+	}
+	if managedVC.InsecureFlag {
+		t.Fatalf("placeholder merge must keep managed insecureFlag:false")
+	}
+	if managedVC.CAFile != "/etc/ssl/placeholder-ca.pem" {
+		t.Fatalf("expected placeholder CA overlay, got %q", managedVC.CAFile)
+	}
+}
+
+func TestFindVirtualCenterPrefersSortedIdentityMatch(t *testing.T) {
+	cfg := &vclib.VSphereConfig{}
+	if err := cfg.LoadConfig(`
+global:
+  secretName: vsphere-creds
+  secretNamespace: kube-system
+vcenter:
+  z-tenant:
+    server: vcenter.ci.example.com
+    caFile: /etc/ssl/z.pem
+    datacenters:
+    - Datacenter
+  a-tenant:
+    server: vcenter.ci.example.com
+    caFile: /etc/ssl/a.pem
+    datacenters:
+    - Datacenter
+`); err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	vc, key, ok := findVirtualCenter(cfg, testRealVCenter)
+	if !ok || vc == nil {
+		t.Fatalf("expected identity match")
+	}
+	if key != "a-tenant" {
+		t.Fatalf("expected lexicographically first tenant key, got %q", key)
+	}
+	if vc.CAFile != "/etc/ssl/a.pem" {
+		t.Fatalf("expected CA from a-tenant, got %q", vc.CAFile)
+	}
+}
+
+func TestVclibFindVirtualCenterIgnoresMismatchedKey(t *testing.T) {
+	cfg := &vclib.VSphereConfig{}
+	if err := cfg.LoadConfig(`
+global:
+  secretName: vsphere-creds
+  secretNamespace: kube-system
+vcenter:
+  a.example.com:
+    server: b.example.com
+    caFile: /etc/ssl/wrong.pem
+    datacenters:
+    - Datacenter
+  tenant-a:
+    server: a.example.com
+    caFile: /etc/ssl/correct.pem
+    datacenters:
+    - Datacenter
+`); err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	host, err := cfg.GetVCenterHostname("a.example.com")
+	if err != nil {
+		t.Fatalf("GetVCenterHostname: %v", err)
+	}
+	if host != "a.example.com" {
+		t.Fatalf("expected identity-aware hostname a.example.com, got %q", host)
+	}
+	ca, _ := cfg.GetTLSTrust("a.example.com")
+	if ca != "/etc/ssl/correct.pem" {
+		t.Fatalf("expected CA from tenant-a, got %q", ca)
 	}
 }
 
