@@ -131,15 +131,15 @@ func validateConfigForInfra(cfg *vclib.VSphereConfig, infra *ocpv1.Infrastructur
 		return nil
 	}
 
-	infraSet := make(map[string]ocpv1.VSpherePlatformVCenterSpec, len(infraVCenters))
 	matchedKeys := make(map[string]struct{}, len(infraVCenters))
+	matchedServers := make(map[string]struct{}, len(infraVCenters))
 	for _, spec := range infraVCenters {
-		infraSet[spec.Server] = spec
 		vc, key, ok := findVirtualCenter(cfg, spec.Server)
 		if !ok {
 			return fmt.Errorf("vcenter %q not found in cloud config", spec.Server)
 		}
 		matchedKeys[key] = struct{}{}
+		matchedServers[spec.Server] = struct{}{}
 		if vc.VCenterIP != "" && vc.VCenterIP != spec.Server {
 			return fmt.Errorf("vcenter %q has mismatched server %q in cloud config", spec.Server, vc.VCenterIP)
 		}
@@ -149,12 +149,12 @@ func validateConfigForInfra(cfg *vclib.VSphereConfig, infra *ocpv1.Infrastructur
 	}
 	for key, vc := range cfg.Config.VirtualCenter {
 		if _, ok := matchedKeys[key]; ok {
+			// A single tenant-reference (or key==server) entry already matched this Infra server.
 			continue
 		}
-		if vc != nil {
-			if _, ok := infraSet[vc.VCenterIP]; ok {
-				continue
-			}
+		identity := virtualCenterServerIdentity(key, vc)
+		if _, ok := matchedServers[identity]; ok {
+			return fmt.Errorf("cloud config has additional vcenter entry %q for already matched server %q", key, identity)
 		}
 		return fmt.Errorf("cloud config has unexpected vcenter %q not present in Infrastructure", key)
 	}
@@ -210,6 +210,14 @@ func findVirtualCenter(cfg *vclib.VSphereConfig, server string) (*cpvconfig.Virt
 		}
 	}
 	return nil, "", false
+}
+
+// virtualCenterServerIdentity returns the server hostname for a VirtualCenter map entry.
+func virtualCenterServerIdentity(key string, vc *cpvconfig.VirtualCenterConfig) string {
+	if vc != nil && vc.VCenterIP != "" {
+		return vc.VCenterIP
+	}
+	return key
 }
 
 func infraVCenterServers(infra *ocpv1.Infrastructure) []string {
@@ -288,31 +296,42 @@ func selectiveLegacyWorkspace(rawLegacy *legacy.VSphereConfig, selectedServer st
 }
 
 func mergeTLSFromRaw(managed, raw *vclib.VSphereConfig) {
-	if raw.Config == nil {
+	if raw.Config == nil || managed.Config == nil {
 		return
 	}
 
 	rawKeys := virtualCenterKeys(raw)
 	managedKeys := virtualCenterKeys(managed)
 
-	for _, key := range managedKeys {
-		managedVC := managed.Config.VirtualCenter[key]
+	for _, managedKey := range managedKeys {
+		managedVC := managed.Config.VirtualCenter[managedKey]
 		if managedVC == nil {
 			continue
 		}
-		if rawVC, ok := raw.Config.VirtualCenter[key]; ok && rawVC != nil {
-			// Exact-host match: keep managed InsecureFlag; only merge CA/thumbprint.
-			applyExactHostTLS(managedVC, rawVC, raw.Config.Global.CAFile, raw.Config.Global.Thumbprint)
+		identity := virtualCenterServerIdentity(managedKey, managedVC)
+		// Exact-host trust merge only for the same server identity (key or VCenterIP).
+		// Never treat placeholder identities as an exact-host match.
+		if isAssistedPlaceholderKey(managedKey, managedVC) || identity == assistedVCenterPlaceholder {
+			continue
 		}
+		rawVC, rawKey, ok := findVirtualCenter(raw, identity)
+		if !ok || rawVC == nil {
+			continue
+		}
+		if isAssistedPlaceholderKey(rawKey, rawVC) {
+			continue
+		}
+		// Keep managed InsecureFlag; only merge CA/thumbprint for the matching server.
+		applyExactHostTLS(managedVC, rawVC, raw.Config.Global.CAFile, raw.Config.Global.Thumbprint)
 	}
 
 	// Assisted-style one-placeholder -> one-real-host transition only.
 	// Do not remap TLS between two unrelated real hostnames.
 	if len(rawKeys) == 1 && len(managedKeys) == 1 && rawKeys[0] != managedKeys[0] {
-		if !isAssistedPlaceholderKey(rawKeys[0], raw.Config.VirtualCenter[rawKeys[0]]) {
+		rawVC := raw.Config.VirtualCenter[rawKeys[0]]
+		if !isAssistedPlaceholderKey(rawKeys[0], rawVC) {
 			return
 		}
-		rawVC := raw.Config.VirtualCenter[rawKeys[0]]
 		managedVC := managed.Config.VirtualCenter[managedKeys[0]]
 		if rawVC != nil && managedVC != nil {
 			applyPlaceholderTLS(managedVC, rawVC, raw.Config.Global.InsecureFlag, raw.Config.Global.CAFile, raw.Config.Global.Thumbprint)

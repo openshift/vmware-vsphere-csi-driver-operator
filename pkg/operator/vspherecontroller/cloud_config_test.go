@@ -364,6 +364,99 @@ datacenters = "Datacenter"
 	}
 }
 
+func TestExactHostTLSMatchesByServerIdentity(t *testing.T) {
+	managed := &vclib.VSphereConfig{}
+	if err := managed.LoadConfig(`
+global:
+  insecureFlag: false
+  secretName: vsphere-creds
+  secretNamespace: kube-system
+vcenter:
+  tenant-a:
+    server: vcenter.ci.example.com
+    insecureFlag: false
+    datacenters:
+    - Datacenter
+`); err != nil {
+		t.Fatalf("LoadConfig managed: %v", err)
+	}
+	raw := &vclib.VSphereConfig{}
+	if err := raw.LoadConfig(`
+[Global]
+secret-name = "vsphere-creds"
+secret-namespace = "kube-system"
+insecure-flag = "0"
+ca-file = "/etc/ssl/raw-ca.pem"
+
+[VirtualCenter "vcenter.ci.example.com"]
+insecure-flag = "0"
+ca-file = "/etc/ssl/vc-ca.pem"
+datacenters = "Datacenter"
+`); err != nil {
+		t.Fatalf("LoadConfig raw: %v", err)
+	}
+
+	mergeTLSFromRaw(managed, raw)
+	managedVC := managed.Config.VirtualCenter["tenant-a"]
+	if managedVC == nil {
+		t.Fatalf("expected tenant-a managed entry")
+	}
+	if managedVC.CAFile != "/etc/ssl/vc-ca.pem" {
+		t.Fatalf("expected CA merged by server identity, got %q", managedVC.CAFile)
+	}
+	if managedVC.InsecureFlag {
+		t.Fatalf("exact-host merge must keep managed insecureFlag:false")
+	}
+}
+
+func TestValidateConfigRejectsDuplicateServerEntries(t *testing.T) {
+	infra := testlib.GetInfraWithVCenter(testRealVCenter)
+	cfg := &vclib.VSphereConfig{}
+	if err := cfg.LoadConfig(`
+global:
+  secretName: vsphere-creds
+  secretNamespace: kube-system
+vcenter:
+  tenant-a:
+    server: vcenter.ci.example.com
+    datacenters:
+    - Datacenter
+  vcenter.ci.example.com:
+    server: vcenter.ci.example.com
+    datacenters:
+    - Datacenter
+`); err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	err := validateConfigForInfra(cfg, infra)
+	if err == nil {
+		t.Fatalf("expected error for additional managed entry for already matched server")
+	}
+	if !strings.Contains(err.Error(), "additional vcenter entry") {
+		t.Fatalf("expected additional vcenter entry error, got: %v", err)
+	}
+}
+
+func TestValidateConfigAllowsSingleTenantReference(t *testing.T) {
+	infra := testlib.GetInfraWithVCenter(testRealVCenter)
+	cfg := &vclib.VSphereConfig{}
+	if err := cfg.LoadConfig(`
+global:
+  secretName: vsphere-creds
+  secretNamespace: kube-system
+vcenter:
+  tenant-a:
+    server: vcenter.ci.example.com
+    datacenters:
+    - Datacenter
+`); err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if err := validateConfigForInfra(cfg, infra); err != nil {
+		t.Fatalf("single tenant-reference entry should be valid: %v", err)
+	}
+}
+
 func TestPlaceholderTLSOnlyForAssistedPlaceholder(t *testing.T) {
 	managed := &vclib.VSphereConfig{}
 	if err := managed.LoadConfig(`
