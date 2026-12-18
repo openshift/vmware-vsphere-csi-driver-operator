@@ -72,6 +72,9 @@ type VSphereController struct {
 
 const (
 	cloudConfigNamespace              = "openshift-config"
+	managedCloudConfigNamespace       = "openshift-config-managed"
+	managedCloudConfigMapName         = "kube-cloud-config"
+	managedCloudConfigKey             = "cloud.conf"
 	infraGlobalName                   = "cluster"
 	legacyConfigMapName               = "vsphere-csi-config"
 	cloudCredSecretName               = "vmware-vsphere-cloud-credentials"
@@ -108,6 +111,7 @@ func NewVSphereController(
 	kubeInformers := apiClients.KubeInformers
 	ocpConfigInformer := apiClients.ConfigInformers
 	configMapInformer := kubeInformers.InformersFor(cloudConfigNamespace).Core().V1().ConfigMaps()
+	managedConfigMapInformer := kubeInformers.InformersFor(managedCloudConfigNamespace).Core().V1().ConfigMaps()
 	infraInformer := ocpConfigInformer.Config().V1().Infrastructures()
 	scInformer := kubeInformers.InformersFor("").Storage().V1().StorageClasses()
 	csiDriverLister := kubeInformers.InformersFor("").Storage().V1().CSIDrivers().Lister()
@@ -144,6 +148,7 @@ func NewVSphereController(
 	return factory.New().WithInformers(
 		apiClients.OperatorClient.Informer(),
 		configMapInformer.Informer(),
+		managedConfigMapInformer.Informer(),
 		apiClients.SecretInformer.Informer(),
 		infraInformer.Informer(),
 		scInformer.Informer(),
@@ -508,26 +513,6 @@ func (c *VSphereController) createVCenterConnection(ctx context.Context, infra *
 	return nil
 }
 
-func (c *VSphereController) loadCloudConfig(infra *ocpv1.Infrastructure) (*vclib.VSphereConfig, error) {
-	cloudConfig := infra.Spec.CloudConfig
-	cloudConfigMap, err := c.configMapLister.ConfigMaps(cloudConfigNamespace).Get(cloudConfig.Name)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get cloud config: %v", err)
-	}
-
-	cfgString, ok := cloudConfigMap.Data[infra.Spec.CloudConfig.Key]
-	if !ok {
-		return nil, fmt.Errorf("cloud config %s/%s does not contain key %q", cloudConfigNamespace, cloudConfig.Name, cloudConfig.Key)
-	}
-
-	config := vclib.VSphereConfig{}
-	err = config.LoadConfig(cfgString)
-	if err != nil {
-		return nil, err
-	}
-	return &config, nil
-}
-
 func (c *VSphereController) updateConditions(
 	ctx context.Context,
 	name string,
@@ -802,19 +787,18 @@ func getUserAndPassword(vcenter string, secretInformer corev1informers.SecretInf
 	//   "vcenter.xyz.vmwarevmc.com.username": "***"
 	// }
 	// So we need to figure those keys out
-	var usernameKey, passwordKey string
+	usernameKey := vcenter + ".username"
+	passwordKey := vcenter + ".password"
 
-	usernameKey = vcenter + ".username"
-	passwordKey = vcenter + ".password"
-
-	if usernameKey == "" || passwordKey == "" {
-		return "", "", fmt.Errorf("could not find vSphere credentials in secret %s/%s", secret.Namespace, secret.Name)
+	username, ok := secret.Data[usernameKey]
+	if !ok {
+		return "", "", fmt.Errorf("could not find key %q in secret %s/%s", usernameKey, secret.Namespace, secret.Name)
 	}
-
-	// Get username and pass from secret created by CCO
-	username := string(secret.Data[usernameKey])
-	password := string(secret.Data[passwordKey])
-	return username, password, nil
+	password, ok := secret.Data[passwordKey]
+	if !ok {
+		return "", "", fmt.Errorf("could not find key %q in secret %s/%s", passwordKey, secret.Namespace, secret.Name)
+	}
+	return string(username), string(password), nil
 }
 
 // The CSI driver expects a password with any quotation marks and backslashes escaped.
@@ -951,17 +935,46 @@ func ConvertToPlatformSpec(config *vclib.VSphereConfig, infra *ocpv1.Infrastruct
 }
 
 func convertIntreeToPlatformSpec(config *vclib.VSphereConfig, platformSpec *ocpv1.VSpherePlatformSpec) {
-	// All this logic should only happen if using legacy cloud provider config and admin has not set up failure domain
+	// All this logic should only happen if using legacy cloud provider config and admin has not set up failure domain.
+	// When LegacyConfig is a selective Workspace overlay on managed YAML, LegacyConfig.VirtualCenter is empty —
+	// fall back to config.Config.VirtualCenter for datacenters / server identity.
 	legacyCfg := config.LegacyConfig
-	if ccmVcenter, ok := legacyCfg.VirtualCenter[legacyCfg.Workspace.VCenterIP]; ok {
-		datacenters := strings.Split(ccmVcenter.Datacenters, ",")
+	server := legacyCfg.Workspace.VCenterIP
+	datacenters := ""
 
-		platformSpec.VCenters = append(platformSpec.VCenters, ocpv1.VSpherePlatformVCenterSpec{
-			Server:      legacyCfg.Workspace.VCenterIP,
-			Datacenters: datacenters,
-		})
-		addFailureDomainsToPlatformSpec(config, platformSpec, legacyCfg.Workspace.VCenterIP)
+	if ccmVcenter, ok := legacyCfg.VirtualCenter[server]; ok {
+		datacenters = ccmVcenter.Datacenters
+	} else if config.Config != nil {
+		if ccmVcenter, ok := config.Config.VirtualCenter[server]; ok && ccmVcenter != nil {
+			datacenters = ccmVcenter.Datacenters
+			if ccmVcenter.VCenterIP != "" {
+				server = ccmVcenter.VCenterIP
+			}
+		} else if len(config.Config.VirtualCenter) == 1 {
+			for key, vc := range config.Config.VirtualCenter {
+				if vc == nil {
+					continue
+				}
+				if vc.VCenterIP != "" {
+					server = vc.VCenterIP
+				} else {
+					server = key
+				}
+				datacenters = vc.Datacenters
+				break
+			}
+		}
 	}
+
+	if server == "" {
+		return
+	}
+
+	platformSpec.VCenters = append(platformSpec.VCenters, ocpv1.VSpherePlatformVCenterSpec{
+		Server:      server,
+		Datacenters: strings.Split(datacenters, ","),
+	})
+	addFailureDomainsToPlatformSpec(config, platformSpec, server)
 }
 
 func addVCenter(config *vclib.VSphereConfig, platformSpec *ocpv1.VSpherePlatformSpec, vCenterName string) {

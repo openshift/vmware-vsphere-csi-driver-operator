@@ -37,6 +37,7 @@ import (
 const (
 	// Operand and operator run in the same namespace
 	cloudConfigNamespace              = "openshift-config"
+	managedCloudConfigNamespace       = "openshift-config-managed"
 	operatorName                      = "vmware-vsphere-csi-driver-operator"
 	operandName                       = "vmware-vsphere-csi-driver"
 	secretName                        = "vmware-vsphere-cloud-credentials"
@@ -46,7 +47,7 @@ const (
 func RunOperator(ctx context.Context, controllerConfig *controllercmd.ControllerContext) error {
 	// Create core clientset and informers
 	kubeClient := kubeclient.NewForConfigOrDie(rest.AddUserAgent(controllerConfig.KubeConfig, operatorName))
-	kubeInformersForNamespaces := v1helpers.NewKubeInformersForNamespaces(kubeClient, utils.DefaultNamespace, cloudConfigNamespace, "")
+	kubeInformersForNamespaces := v1helpers.NewKubeInformersForNamespaces(kubeClient, utils.DefaultNamespace, cloudConfigNamespace, managedCloudConfigNamespace, "")
 	secretInformer := kubeInformersForNamespaces.InformersFor(utils.DefaultNamespace).Core().V1().Secrets()
 	configMapInformer := kubeInformersForNamespaces.InformersFor(utils.DefaultNamespace).Core().V1().ConfigMaps()
 	nodeInformer := kubeInformersForNamespaces.InformersFor("").Core().V1().Nodes()

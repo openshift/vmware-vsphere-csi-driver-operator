@@ -26,10 +26,13 @@ import (
 var f embed.FS
 
 const (
-	cloudConfigNamespace = "openshift-config"
-	infraGlobalName      = "cluster"
-	secretName           = "vmware-vsphere-cloud-credentials"
-	defaultNamespace     = "openshift-cluster-csi-drivers"
+	cloudConfigNamespace        = "openshift-config"
+	managedCloudConfigNamespace = "openshift-config-managed"
+	managedCloudConfigMapName   = "kube-cloud-config"
+	managedCloudConfigKey       = "cloud.conf"
+	infraGlobalName             = "cluster"
+	secretName                  = "vmware-vsphere-cloud-credentials"
+	defaultNamespace            = "openshift-cluster-csi-drivers"
 )
 
 // fakeInstance is a fake CSI driver instance that also fullfils the OperatorClient interface
@@ -48,6 +51,7 @@ func WaitForSync(clients *utils.APIClient, stopCh <-chan struct{}) {
 	clients.KubeInformers.InformersFor(defaultNamespace).WaitForCacheSync(stopCh)
 	clients.KubeInformers.InformersFor("").WaitForCacheSync(stopCh)
 	clients.KubeInformers.InformersFor(cloudConfigNamespace).WaitForCacheSync(stopCh)
+	clients.KubeInformers.InformersFor(managedCloudConfigNamespace).WaitForCacheSync(stopCh)
 	clients.ConfigInformers.WaitForCacheSync(stopCh)
 	if clients.OCPOperatorInformers != nil {
 		clients.OCPOperatorInformers.WaitForCacheSync(stopCh)
@@ -71,7 +75,7 @@ func StartFakeInformer(clients *utils.APIClient, stopCh <-chan struct{}) {
 func NewFakeClients(coreObjects []runtime.Object, operatorObject *FakeDriverInstance, configObject runtime.Object) *utils.APIClient {
 	dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
 	kubeClient := fakecore.NewSimpleClientset(coreObjects...)
-	kubeInformers := v1helpers.NewKubeInformersForNamespaces(kubeClient, defaultNamespace, cloudConfigNamespace, "")
+	kubeInformers := v1helpers.NewKubeInformersForNamespaces(kubeClient, defaultNamespace, cloudConfigNamespace, managedCloudConfigNamespace, "")
 	nodeInformer := kubeInformers.InformersFor("").Core().V1().Nodes()
 	secretInformer := kubeInformers.InformersFor(defaultNamespace).Core().V1().Secrets()
 
@@ -127,9 +131,13 @@ func GetClusterCSIDriver(hasTopology bool) *opv1.ClusterCSIDriver {
 
 func AddInitialObjects(objects []runtime.Object, clients *utils.APIClient) error {
 	for _, obj := range objects {
-		switch obj.(type) {
+		switch typed := obj.(type) {
 		case *v1.ConfigMap:
-			configMapInformer := clients.KubeInformers.InformersFor(cloudConfigNamespace).Core().V1().ConfigMaps().Informer()
+			ns := typed.Namespace
+			if ns == "" {
+				ns = cloudConfigNamespace
+			}
+			configMapInformer := clients.KubeInformers.InformersFor(ns).Core().V1().ConfigMaps().Informer()
 			configMapInformer.GetStore().Add(obj)
 		case *v1.Secret:
 			secretInformer := clients.SecretInformer.Informer()
@@ -479,6 +487,103 @@ func GetSecret() *v1.Secret {
 		Data: map[string][]byte{
 			"localhost.password": []byte("vsphere-password"),
 			"localhost.username": []byte("vsphere-user"),
+			// GetConfigMap uses VirtualCenter "dc0"; ConvertToPlatformSpec may surface that hostname for secret lookup.
+			"dc0.password": []byte("vsphere-password"),
+			"dc0.username": []byte("vsphere-user"),
+		},
+	}
+}
+
+// GetPlaceholderCloudConfigMap returns a raw openshift-config cloud config that still
+// contains the Assisted installer placeholder vCenter hostname.
+func GetPlaceholderCloudConfigMap() *v1.ConfigMap {
+	return &v1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "cloud-provider-config",
+			Namespace: cloudConfigNamespace,
+		},
+		Data: map[string]string{
+			"config": `
+[Global]
+secret-name = "vsphere-creds"
+secret-namespace = "kube-system"
+insecure-flag = "1"
+
+[Workspace]
+server = "vcenterplaceholder"
+datacenter = "Datacenter"
+default-datastore = "LocalDS_0"
+folder = "/Datacenter/vm"
+
+[VirtualCenter "vcenterplaceholder"]
+datacenters = "Datacenter"
+`,
+		},
+	}
+}
+
+// GetManagedKubeCloudConfigMap returns a CCCMO-shaped managed cloud.conf for the real vCenter.
+func GetManagedKubeCloudConfigMap(server, datacenter string) *v1.ConfigMap {
+	if server == "" {
+		server = "vcenter.ci.example.com"
+	}
+	if datacenter == "" {
+		datacenter = "Datacenter"
+	}
+	return &v1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      managedCloudConfigMapName,
+			Namespace: managedCloudConfigNamespace,
+		},
+		Data: map[string]string{
+			managedCloudConfigKey: fmt.Sprintf(`
+global:
+  insecureFlag: false
+  secretName: vsphere-creds
+  secretNamespace: kube-system
+vcenter:
+  %s:
+    server: %s
+    port: 443
+    insecureFlag: false
+    datacenters:
+    - %s
+`, server, server, datacenter),
+		},
+	}
+}
+
+// GetInfraWithVCenter returns Infrastructure with a single real vCenter server.
+func GetInfraWithVCenter(server string) *ocpv1.Infrastructure {
+	if server == "" {
+		server = "vcenter.ci.example.com"
+	}
+	infra := GetInfraObject()
+	infra.Spec.PlatformSpec.VSphere = &ocpv1.VSpherePlatformSpec{
+		VCenters: []ocpv1.VSpherePlatformVCenterSpec{
+			{
+				Server:      server,
+				Port:        443,
+				Datacenters: []string{"Datacenter"},
+			},
+		},
+	}
+	return infra
+}
+
+// GetSecretForVCenter returns cloud credentials keyed by the given vCenter hostname.
+func GetSecretForVCenter(server string) *v1.Secret {
+	if server == "" {
+		server = "vcenter.ci.example.com"
+	}
+	return &v1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      secretName,
+			Namespace: defaultNamespace,
+		},
+		Data: map[string][]byte{
+			server + ".password": []byte("vsphere-password"),
+			server + ".username": []byte("vsphere-user"),
 		},
 	}
 }
