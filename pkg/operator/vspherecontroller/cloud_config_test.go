@@ -409,6 +409,55 @@ datacenters = "Datacenter"
 	}
 }
 
+// Raw may contain a map key that names host A while its server field points at B.
+// Exact-host TLS must follow server identity, not the misleading key.
+func TestExactHostTLSIgnoresMismatchedKeyIdentity(t *testing.T) {
+	managed := &vclib.VSphereConfig{}
+	if err := managed.LoadConfig(`
+global:
+  insecureFlag: false
+  secretName: vsphere-creds
+  secretNamespace: kube-system
+vcenter:
+  tenant-a:
+    server: a.example.com
+    insecureFlag: false
+    datacenters:
+    - Datacenter
+`); err != nil {
+		t.Fatalf("LoadConfig managed: %v", err)
+	}
+	raw := &vclib.VSphereConfig{}
+	if err := raw.LoadConfig(`
+global:
+  insecureFlag: false
+  secretName: vsphere-creds
+  secretNamespace: kube-system
+vcenter:
+  a.example.com:
+    server: b.example.com
+    caFile: /etc/ssl/wrong-ca.pem
+    datacenters:
+    - Datacenter
+  tenant-a:
+    server: a.example.com
+    caFile: /etc/ssl/correct-ca.pem
+    datacenters:
+    - Datacenter
+`); err != nil {
+		t.Fatalf("LoadConfig raw: %v", err)
+	}
+
+	mergeTLSFromRaw(managed, raw)
+	managedVC := managed.Config.VirtualCenter["tenant-a"]
+	if managedVC == nil {
+		t.Fatalf("expected tenant-a managed entry")
+	}
+	if managedVC.CAFile != "/etc/ssl/correct-ca.pem" {
+		t.Fatalf("expected CA from identity-matched tenant entry, got %q", managedVC.CAFile)
+	}
+}
+
 func TestValidateConfigRejectsDuplicateServerEntries(t *testing.T) {
 	infra := testlib.GetInfraWithVCenter(testRealVCenter)
 	cfg := &vclib.VSphereConfig{}

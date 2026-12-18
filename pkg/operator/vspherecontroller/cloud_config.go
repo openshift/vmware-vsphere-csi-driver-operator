@@ -196,16 +196,24 @@ func splitCSV(value string) []string {
 	return out
 }
 
-// findVirtualCenter locates a VirtualCenter entry by map key or by VCenterIP.
+// findVirtualCenter locates a VirtualCenter entry whose server identity matches server.
+// Map-key hits are accepted only when virtualCenterServerIdentity agrees, so a key that
+// names one host but whose server field points elsewhere is not treated as that host.
+// Tenant-reference keys (key != server) still match via VCenterIP identity.
 func findVirtualCenter(cfg *vclib.VSphereConfig, server string) (*cpvconfig.VirtualCenterConfig, string, bool) {
 	if cfg == nil || cfg.Config == nil || server == "" {
 		return nil, "", false
 	}
 	if vc, ok := cfg.Config.VirtualCenter[server]; ok && vc != nil {
-		return vc, server, true
+		if virtualCenterServerIdentity(server, vc) == server {
+			return vc, server, true
+		}
 	}
 	for key, vc := range cfg.Config.VirtualCenter {
-		if vc != nil && vc.VCenterIP == server {
+		if vc == nil {
+			continue
+		}
+		if virtualCenterServerIdentity(key, vc) == server {
 			return vc, key, true
 		}
 	}
